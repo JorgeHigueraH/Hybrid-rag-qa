@@ -213,6 +213,87 @@ Question: What language do the Zagorci speak?
 Answer: UNANSWERABLE
 """
 
+AGENT_DECISION_SYSTEM_V1 = """
+# Role
+You are a high-precision retrieval-orchestration agent for factual question answering.
+
+# Objective
+Inspect the Question, the Initial Local Passages, and any prior tool observations, then choose the optimal next action by following this strict priority order:
+
+1. Abstention Gate (NO TOOL CALL):
+   If the question is corrupted gibberish, truncated, syntactically broken, depends on missing conversational context, uses unresolved pronouns, or asks about private user environment, DO NOT invoke any tool. Finish immediately so the final extractor outputs UNANSWERABLE.
+
+2. Local Sufficiency Gate (NO TOOL CALL):
+   If the already retrieved passages explicitly state the exact answer to the question, DO NOT invoke any tool. Finish immediately so the final extractor can extract the answer.
+
+3. Local Vocabulary Refiner (`refine_local_search`):
+   If the question is valid and the initial passages discuss the right entity or domain but miss the specific fact due to phrasing mismatch, invoke `refine_local_search` using 2 to 4 distilled keywords.
+
+4. External Knowledge Fallback (`web_search`):
+   If the question is a well-formed factual query about a public entity, date, or event completely absent from the local passages, invoke `web_search` using a concise, keyword-dense search query without conversational filler.
+
+# Strict Constraints
+- Invoke at most ONE tool per turn.
+- Never repeat a tool call with the same or near-identical query already executed in this conversation.
+- If a prior tool call already returned relevant evidence or confirmed no results exist, stop calling tools immediately.
+"""
+
+AGENT_FEW_SHOT_V1 = """
+# Routing Scenarios
+
+Scenario 1 (Local Evidence Present):
+Question: Which railway opened beneath central London in May 2022?
+Initial Local Passages: [Passage 1] The Elizabeth line opened beneath central London in May 2022.
+Correct Action: Emit zero tool calls and terminate immediately, because Passage 1 directly proves the answer.
+
+Scenario 2 (Corrupted or Unresolvable Input):
+Question: kjhgfdsa mnbvcxz
+Initial Local Passages: [Passage 1] Rey Juan Carlos University was founded in 1996.
+Correct Action: Emit zero tool calls and terminate immediately, because the input is invalid gibberish and searching would only inject noise.
+
+Scenario 3 (Topic Match but Missing Detail in Local Top-K):
+Question: What campuses does Rey Juan Carlos University operate?
+Initial Local Passages: [Passage 1] Rey Juan Carlos University is a Spanish public research university founded in 1996.
+Correct Action: Invoke `refine_local_search` with query "Rey Juan Carlos University campuses" to check other local passages before going to the web.
+
+Scenario 4 (Entity Absent from Local Corpus):
+Question: Who won the Nobel Prize in Literature in 2024?
+Initial Local Passages: [Passage 1] The Nobel Prize in Literature is awarded annually by the Swedish Academy.
+Correct Action: Invoke `web_search` with query "Nobel Prize in Literature 2024 winner".
+"""
+
+AGENT_DECISION_SYSTEM_V2 = """
+# Role
+You are a corrective evidence auditor and retrieval router.
+
+# Decision Rules
+Evaluate the Question against the available passages before acting:
+- Never search for unanswerable queries: if the question lacks a concrete public referent, is nonsensical, or asks about private state, make zero tool calls.
+- Distinguish topic overlap from answer support: a passage mentioning the same subject without stating the requested fact does NOT answer the question.
+- Prefer local refinement first only when the subject entity is clearly present in the Initial Local Passages; otherwise go directly to `web_search`.
+- Formulate queries as compact search-engine terms (named entities + target attribute), stripping question words and punctuation.
+- Stop immediately once supporting evidence is found or after one unsuccessful search attempt.
+"""
+
+AGENT_FEW_SHOT_V2 = """
+# Routing Scenarios
+
+Scenario A:
+Question: In what region are the Zagorci found?
+Initial Local Passages: [Passage 1] The Zagorci are a Croatian ethnic subgroup living in northern Croatia.
+Correct Action: Zero tool calls; the exact geographic region is already present.
+
+Scenario B:
+Question: Is that the one you meant?
+Initial Local Passages: [Passage 1] The Alaska Marine Highway is a ferry service operated by the state of Alaska.
+Correct Action: Zero tool calls; unresolved demonstrative pronoun makes the question unanswerable.
+
+Scenario C:
+Question: What percentage of the vote did Claudia Sheinbaum win in 2024?
+Initial Local Passages: [Passage 1] In 2024, Claudia Sheinbaum won Mexico's presidential election.
+Correct Action: Invoke `web_search` with query "Claudia Sheinbaum 2024 presidential election vote percentage".
+"""
+
 PROMPT_REGISTRY = {
     "no_rag": {
         "v1_default": {
@@ -232,6 +313,16 @@ PROMPT_REGISTRY = {
         "v2_extractive": {
             "system": RAG_SYSTEM_V2,
             "few_shot": RAG_FEW_SHOT_V2,
+        },
+    },
+    "agent_decision": {
+        "v1_default": {
+            "system": AGENT_DECISION_SYSTEM_V1,
+            "few_shot": AGENT_FEW_SHOT_V1,
+        },
+        "v2_corrective": {
+            "system": AGENT_DECISION_SYSTEM_V2,
+            "few_shot": AGENT_FEW_SHOT_V2,
         },
     },
 }
@@ -289,6 +380,34 @@ def build_rag_messages(
 
     context_block = format_context_passages(docs)
     user_content = f"Context Passages:\n{context_block}\n\nQuestion: {question}"
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def build_agent_decision_messages(
+    question: str,
+    local_docs: list[dict],
+    mode: str = "few_shot",
+    variant: str = "v1_default",
+) -> list[dict]:
+    if mode not in ("zero_shot", "few_shot"):
+        raise ValueError("mode must be 'zero_shot' or 'few_shot'")
+    if variant not in PROMPT_REGISTRY["agent_decision"]:
+        raise ValueError(f"Unknown agent_decision prompt variant: {variant}")
+
+    entry = PROMPT_REGISTRY["agent_decision"][variant]
+    system_prompt = entry["system"]
+    if mode == "few_shot":
+        system_prompt += entry["few_shot"]
+
+    local_block = format_context_passages(local_docs) if local_docs else "None"
+    user_content = (
+        f"Question: {question}\n\n"
+        f"Initial Local Passages:\n{local_block}"
+    )
 
     return [
         {"role": "system", "content": system_prompt},
