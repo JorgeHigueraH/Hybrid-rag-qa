@@ -109,3 +109,76 @@ class DenseRetriever:
             )
         return results
 
+class HybridRetriever:
+    def __init__(
+        self,
+        bm25_retriever: BM25Retriever,
+        dense_retriever: DenseRetriever,
+        fusion_method: str = "rrf",
+        rrf_k: int = 60,
+        alpha: float = 0.5,
+    ):
+        if fusion_method not in ("rrf", "weighted"):
+            raise ValueError("fusion_method must be 'rrf' or 'weighted'")
+        self.bm25 = bm25_retriever
+        self.dense = dense_retriever
+        self.fusion_method = fusion_method
+        self.rrf_k = rrf_k
+        self.alpha = alpha
+
+    @staticmethod
+    def _min_max_normalize(results: list[dict]) -> dict[str, float]:
+        if not results:
+            return {}
+        scores = [r["score"] for r in results]
+        min_s = min(scores)
+        max_s = max(scores)
+        if max_s - min_s == 0:
+            return {r["id"]: 1.0 for r in results}
+        return {
+            r["id"]: (r["score"] - min_s) / (max_s - min_s)
+            for r in results
+        }
+
+    def retrieve(self, query: str, top_k: int = 3) -> list[dict]:
+        candidate_k = max(top_k * 4, 15)
+        bm25_results = self.bm25.retrieve(query, top_k=candidate_k)
+        dense_results = self.dense.retrieve(query, top_k=candidate_k)
+
+        doc_texts: dict[str, str] = {}
+        for item in bm25_results:
+            doc_texts[item["id"]] = item["text"]
+        for item in dense_results:
+            doc_texts[item["id"]] = item["text"]
+
+        fused_scores: dict[str, float] = {doc_id: 0.0 for doc_id in doc_texts}
+
+        if self.fusion_method == "rrf":
+            for rank, item in enumerate(bm25_results, start=1):
+                fused_scores[item["id"]] += 1.0 / (self.rrf_k + rank)
+            for rank, item in enumerate(dense_results, start=1):
+                fused_scores[item["id"]] += 1.0 / (self.rrf_k + rank)
+        else:
+            bm25_norm = self._min_max_normalize(bm25_results)
+            dense_norm = self._min_max_normalize(dense_results)
+            for doc_id in doc_texts:
+                s_dense = dense_norm.get(doc_id, 0.0)
+                s_bm25 = bm25_norm.get(doc_id, 0.0)
+                fused_scores[doc_id] = (
+                    self.alpha * s_dense + (1.0 - self.alpha) * s_bm25
+                )
+
+        ranked_ids = sorted(
+            fused_scores.keys(),
+            key=lambda doc_id: fused_scores[doc_id],
+            reverse=True,
+        )[:top_k]
+
+        return [
+            {
+                "id": doc_id,
+                "text": doc_texts[doc_id],
+                "score": float(fused_scores[doc_id]),
+            }
+            for doc_id in ranked_ids
+        ]
