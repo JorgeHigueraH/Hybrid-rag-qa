@@ -1,4 +1,3 @@
-
 import gc
 import json
 import urllib.request
@@ -28,7 +27,7 @@ MODELS = [
 DATA_PATH = "data/dev.json"
 MAX_SAMPLES = 200
 
-RESULTS_DIR = Path("results")
+RESULTS_DIR = Path("results/p1")
 PLOT_PATH = RESULTS_DIR / "p1_comparison.png"
 
 
@@ -431,7 +430,7 @@ if __name__ == "__main__":
 
         p_zero = NoRAGPipeline(
             model_name=model_name,
-            mode="zero_shot"
+            mode="zero_shot",
         )
 
         p_few = NoRAGPipeline(

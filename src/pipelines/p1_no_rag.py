@@ -1,11 +1,11 @@
-
 import time
 from pydantic import BaseModel, Field
 from langchain_ollama import ChatOllama
 
 from src.base import BaseQAPipeline, Prediction
+from src.prompts import build_no_rag_messages
 
-
+#Controlar la salida del LLM en base a una reglas (description) (pydantic)
 class ShortAnswer(BaseModel):
     answer: str = Field(
         description=(
@@ -16,73 +16,13 @@ class ShortAnswer(BaseModel):
     )
 
 
-# Shared instructions: identical for both experimental conditions.
-BASE_SYSTEM = """
-# Role
-You are a precise factual question-answering system.
-
-# Task
-Answer factual questions using your existing knowledge.
-This is a NO-RAG system: you cannot access external documents,
-search engines, previous conversations or the user's environment.
-
-# Answering rules
-- Return only the answer, never a complete explanatory sentence.
-- Provide the shortest complete answer that preserves the necessary
-  information.
-- Include all essential names, dates, numbers and distinguishing words.
-- Do not impose an arbitrary word limit.
-- Do not add explanations, introductions or confidence statements.
-- Never invent information or guess.
-- If you cannot reliably determine the exact answer, return UNANSWERABLE.
-
-# Unanswerable questions
-Return exactly UNANSWERABLE when:
-- The question is incomplete, corrupted or meaningless.
-- The question depends on missing conversational context.
-- It refers to unspecified people, objects or previous messages.
-- It asks about private information or the user's physical environment
-  that you cannot observe.
-- It is impossible to answer from the available information.
-
-# Output
-Return only the answer in the structured answer field.
-For unanswerable questions, use exactly: UNANSWERABLE.
-"""
-
-
-FEW_SHOT_EXAMPLES = """
-# Examples
-
-Question: In what region are the Zagorci found?
-Answer: northern Croatia
-
-Question: Which railway opened beneath central London in May 2022?
-Answer: Elizabeth line
-
-Question: Who won Mexico's 2024 presidential election?
-Answer: Claudia Sheinbaum
-
-Question: What is the Alaska ferry network called?
-Answer: the Alaska Marine Highway
-
-Question: Is that the one you meant?
-Answer: UNANSWERABLE
-
-Question: What is in my left pocket right now?
-Answer: UNANSWERABLE
-
-Question: kjhgfdsa mnbvcxz
-Answer: UNANSWERABLE
-"""
-
-
 class NoRAGPipeline(BaseQAPipeline):
 
     def __init__(
         self,
         model_name: str = "qwen2.5:7b",
-        mode: str = "few_shot"
+        mode: str = "few_shot",
+        prompt_variant: str = "v1_default",
     ):
         if mode not in ("zero_shot", "few_shot"):
             raise ValueError(
@@ -95,6 +35,7 @@ class NoRAGPipeline(BaseQAPipeline):
 
         self.mode = mode
         self.model_name = model_name
+        self.prompt_variant = prompt_variant
 
         # Identical model configuration for both conditions.
         llm = ChatOllama(
@@ -108,12 +49,6 @@ class NoRAGPipeline(BaseQAPipeline):
             ShortAnswer,
             include_raw=True
         )
-
-        # Only the examples change between experimental conditions.
-        self.system_prompt = BASE_SYSTEM
-
-        if mode == "few_shot":
-            self.system_prompt += FEW_SHOT_EXAMPLES
 
     @staticmethod
     def _extract_answer(parsed) -> str:
@@ -142,16 +77,11 @@ class NoRAGPipeline(BaseQAPipeline):
 
     def predict(self, question: str) -> Prediction:
 
-        messages = [
-            {
-                "role": "system",
-                "content": self.system_prompt
-            },
-            {
-                "role": "user",
-                "content": f"Question: {question}"
-            }
-        ]
+        messages = build_no_rag_messages(
+            question=question,
+            mode=self.mode,
+            variant=self.prompt_variant,
+        )
 
         start_time = time.perf_counter()
 
