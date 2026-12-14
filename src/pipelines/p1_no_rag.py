@@ -37,7 +37,6 @@ class NoRAGPipeline(BaseQAPipeline):
         self.model_name = model_name
         self.prompt_variant = prompt_variant
 
-        # Identical model configuration for both conditions.
         llm = ChatOllama(
             model=model_name,
             temperature=0,
@@ -98,7 +97,6 @@ class NoRAGPipeline(BaseQAPipeline):
 
             answer_text = self._extract_answer(parsed)
 
-            # Extract token usage when available.
             if raw_msg is not None:
                 usage = getattr(
                     raw_msg,

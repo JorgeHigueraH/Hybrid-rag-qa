@@ -14,9 +14,6 @@ from src.evaluate import evaluate_pipeline
 from src.pipelines.p1_no_rag import NoRAGPipeline
 
 
-# ---------------------------------------------------------
-# CONFIGURATION
-# ---------------------------------------------------------
 
 MODELS = [
     "qwen2.5:3b",
@@ -30,10 +27,6 @@ MAX_SAMPLES = 200
 RESULTS_DIR = Path("results/p1")
 PLOT_PATH = RESULTS_DIR / "p1_comparison.png"
 
-
-# ---------------------------------------------------------
-# OLLAMA MANAGEMENT
-# ---------------------------------------------------------
 
 def unload_ollama_model(model_name: str):
     """Unload the model from Ollama memory."""
@@ -63,10 +56,6 @@ def warmup_pipeline(pipeline: BaseQAPipeline):
     for _ in range(2):
         pipeline.predict("What is 2 + 2?")
 
-
-# ---------------------------------------------------------
-# RESULTS STORAGE
-# ---------------------------------------------------------
 
 def save_results(
     pipeline: BaseQAPipeline,
@@ -120,9 +109,6 @@ def save_results(
         )
 
 
-# ---------------------------------------------------------
-# INTERLEAVED EVALUATION
-# ---------------------------------------------------------
 
 def evaluate_interleaved(
     p_zero: BaseQAPipeline,
@@ -164,7 +150,6 @@ def evaluate_interleaved(
 
         question = item["question"]
 
-        # Alternate execution order to reduce systematic bias.
         if idx % 2 == 0:
             pz = p_zero.predict(question)
             pf = p_few.predict(question)
@@ -180,7 +165,6 @@ def evaluate_interleaved(
             f=f"{pf.latency_s:.3f}s"
         )
 
-    # Calculate metrics using the same evaluation dataset.
     metrics_zero = evaluate_pipeline(
         preds_zero,
         dataset
@@ -191,7 +175,6 @@ def evaluate_interleaved(
         dataset
     )
 
-    # Save individual predictions and metrics.
     save_results(
         p_zero,
         preds_zero,
@@ -208,10 +191,6 @@ def evaluate_interleaved(
 
     return metrics_zero, metrics_few
 
-
-# ---------------------------------------------------------
-# COMPARISON TABLE
-# ---------------------------------------------------------
 
 def print_comparison_table(results_summary: list[dict]):
     """Print comparison between all evaluated configurations."""
@@ -236,9 +215,6 @@ def print_comparison_table(results_summary: list[dict]):
         )
 
 
-# ---------------------------------------------------------
-# SPEED VS ACCURACY PLOT
-# ---------------------------------------------------------
 
 def plot_speed_vs_accuracy(
     results_summary: list[dict],
@@ -293,7 +269,6 @@ def plot_speed_vs_accuracy(
                 )
             )
 
-            # Connect Zero-shot and Few-shot configurations.
             if len(model_points) == 2:
 
                 x_vals = [
@@ -314,7 +289,6 @@ def plot_speed_vs_accuracy(
                     alpha=0.5
                 )
 
-            # Plot individual configurations.
             for point in model_points:
 
                 x = point["avg_latency_s"]
@@ -355,7 +329,6 @@ def plot_speed_vs_accuracy(
         ax.margins(0.22)
         ax.grid(True, linestyle=":", alpha=0.6)
 
-    # Legend.
     legend_handles = [
         plt.Line2D(
             [0],
@@ -414,9 +387,6 @@ def plot_speed_vs_accuracy(
     print(f"\nGráfica guardada en: {output}")
 
 
-# ---------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------
 
 if __name__ == "__main__":
 
@@ -440,14 +410,12 @@ if __name__ == "__main__":
 
         try:
 
-            # Warmup both configurations.
             print("\nWarmup Zero-shot...")
             warmup_pipeline(p_zero)
 
             print("Warmup Few-shot...")
             warmup_pipeline(p_few)
 
-            # Interleaved evaluation.
             print("\nIniciando evaluación intercalada...")
 
             m_zero, m_few = evaluate_interleaved(
@@ -457,7 +425,6 @@ if __name__ == "__main__":
                 max_samples=MAX_SAMPLES
             )
 
-            # Store results.
             summary.append({
                 "model": model_name,
                 "mode": "zero_shot",
@@ -474,7 +441,6 @@ if __name__ == "__main__":
 
         finally:
 
-            # Always release model resources.
             del p_zero
             del p_few
 
@@ -482,10 +448,8 @@ if __name__ == "__main__":
 
             gc.collect()
 
-    # Final comparison.
     print_comparison_table(summary)
 
-    # Generate plot.
     plot_speed_vs_accuracy(
         summary,
         output_path=str(PLOT_PATH)
