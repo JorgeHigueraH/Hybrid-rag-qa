@@ -1,3 +1,4 @@
+import re
 import time
 from typing import TypedDict
 
@@ -32,6 +33,7 @@ class AgentState(TypedDict):
     local_docs: list[dict]
     web_docs: list[dict]
     retrieved_ids: list[str]
+    executed_queries: list[str]
     web_calls: int
     llm_calls: int
     steps: int
@@ -87,7 +89,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
         synth_llm = ChatOllama(
             model=model_name,
             temperature=0,
-            num_predict=64,
+            num_predict=96,
             client_kwargs={"timeout": 20.0},
         )
         self.structured_llm = synth_llm.with_structured_output(
@@ -147,19 +149,69 @@ class AgenticRAGPipeline(BaseQAPipeline):
         )
 
     @staticmethod
-    def _extract_answer(parsed) -> str:
-        if parsed is None:
-            return "UNANSWERABLE"
-
-        if isinstance(parsed, dict):
-            answer = parsed.get("answer")
+    def _normalize_tool_query(t_args, fallback_question: str) -> str:
+        if isinstance(t_args, str):
+            raw = t_args
+        elif isinstance(t_args, dict):
+            raw = (
+                t_args.get("query")
+                or t_args.get("keywords")
+                or t_args.get("search_query")
+                or t_args.get("q")
+            )
+            if raw is None and len(t_args) == 1:
+                raw = next(iter(t_args.values()))
         else:
-            answer = getattr(parsed, "answer", None)
+            raw = t_args
+
+        if isinstance(raw, dict):
+            parts = []
+            for v in raw.values():
+                if isinstance(v, list):
+                    parts.extend(str(x) for x in v if x)
+                elif v:
+                    parts.append(str(v))
+            query = " ".join(parts)
+        elif isinstance(raw, list):
+            query = " ".join(str(x) for x in raw if x)
+        elif raw is not None:
+            query = str(raw)
+        else:
+            query = fallback_question
+
+        cleaned = " ".join(query.strip().split())
+        return cleaned if cleaned else fallback_question
+
+    @staticmethod
+    def _clean_surface_artifacts(text: str) -> str:
+        text = text.strip()
+        text = re.sub(r"^(?:math:|latex:|answer:)\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"^strconv\((.*)\)$", r"\1", text, flags=re.IGNORECASE)
+        text = re.sub(r"^\{\s*([^{}]+?)\s*\}$", r"\1", text)
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+            text = text[1:-1].strip()
+        return text.strip()
+
+    @classmethod
+    def _extract_answer(cls, parsed, raw_msg=None) -> str:
+        answer = None
+        if parsed is not None:
+            if isinstance(parsed, dict):
+                answer = parsed.get("answer")
+            else:
+                answer = getattr(parsed, "answer", None)
+        elif raw_msg is not None:
+            raw_content = str(getattr(raw_msg, "content", "") or "").strip()
+            match = re.search(r'"answer"\s*:\s*"([^"]+)"', raw_content)
+            if match:
+                answer = match.group(1)
+            elif raw_content and not raw_content.startswith("{"):
+                answer = raw_content.splitlines()[0]
 
         if answer is None:
             return "UNANSWERABLE"
 
-        answer = str(answer).strip()
+        answer = cls._clean_surface_artifacts(str(answer))
         if not answer or answer.upper().strip(" .") == "UNANSWERABLE":
             return "UNANSWERABLE"
 
@@ -167,17 +219,18 @@ class AgenticRAGPipeline(BaseQAPipeline):
 
     def _node_local_retrieve(self, state: AgentState) -> dict:
         docs = self.retriever.retrieve(state["question"], top_k=self.top_k)
-        ids = [d["id"] for d in docs]
+        tagged_docs = [{**d, "source": "local"} for d in docs]
+        ids = [d["id"] for d in tagged_docs]
         messages = build_agent_decision_messages(
             question=state["question"],
-            local_docs=docs,
+            local_docs=tagged_docs,
             mode=self.mode,
             variant=self.decision_variant,
         )
         traj = list(state["trajectory"])
         traj.append({"node": "local_retrieve", "retrieved_ids": ids})
         return {
-            "local_docs": docs,
+            "local_docs": tagged_docs,
             "retrieved_ids": ids,
             "messages": messages,
             "trajectory": traj,
@@ -222,6 +275,11 @@ class AgenticRAGPipeline(BaseQAPipeline):
             return "tools"
         return "synthesize"
 
+    def _route_after_tools(self, state: AgentState) -> str:
+        if state["steps"] >= self.max_steps:
+            return "synthesize"
+        return "agent_reason"
+
     def _node_execute_tools(self, state: AgentState) -> dict:
         last_msg = state["messages"][-1]
         tool_calls = getattr(last_msg, "tool_calls", None) or []
@@ -230,21 +288,29 @@ class AgenticRAGPipeline(BaseQAPipeline):
         local_docs = list(state["local_docs"])
         web_docs = list(state["web_docs"])
         retrieved_ids = list(state["retrieved_ids"])
+        executed_queries = list(state["executed_queries"])
         web_calls = state["web_calls"]
         traj = list(state["trajectory"])
 
-        for call in tool_calls:
+        for call in tool_calls[:1]:
             t_name = call.get("name", "")
             t_args = call.get("args", {})
             t_id = call.get("id", "call_0")
-            query_arg = str(t_args.get("query", state["question"]))
+            query_arg = self._normalize_tool_query(t_args, state["question"])
+            dedup_key = f"{t_name}:{query_arg.lower()}"
 
-            if t_name == "refine_local_search":
+            if dedup_key in executed_queries:
+                obs = (
+                    "This exact search query was already executed. "
+                    "Use different keywords, try web_search, or stop and answer."
+                )
+            elif t_name == "refine_local_search":
+                executed_queries.append(dedup_key)
                 extra_docs = self.retriever.retrieve(query_arg, top_k=self.top_k)
                 existing_ids = set(retrieved_ids)
                 for d in extra_docs:
                     if d["id"] not in existing_ids:
-                        local_docs.append(d)
+                        local_docs.append({**d, "source": "local"})
                         retrieved_ids.append(d["id"])
                         existing_ids.add(d["id"])
                 obs = (
@@ -253,6 +319,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
                     else "No local passages found."
                 )
             elif t_name == "web_search":
+                executed_queries.append(dedup_key)
                 hits = self.web_searcher.search(query_arg)
                 web_calls += 1
                 for idx, h in enumerate(hits, start=len(web_docs) + 1):
@@ -260,6 +327,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
                         {
                             "id": f"web_{idx}",
                             "text": f"{h['title']}: {h['snippet']}".strip(": "),
+                            "source": "web",
                         }
                     )
                 obs = (
@@ -276,11 +344,19 @@ class AgenticRAGPipeline(BaseQAPipeline):
                 {
                     "node": "tool",
                     "name": t_name,
-                    "args": t_args,
+                    "args": {"query": query_arg},
                 }
             )
             new_messages.append(
                 ToolMessage(content=obs, tool_call_id=t_id)
+            )
+
+        for idx, extra_call in enumerate(tool_calls[1:], start=1):
+            new_messages.append(
+                ToolMessage(
+                    content="Skipped extra tool call; only one tool is permitted per step.",
+                    tool_call_id=extra_call.get("id", f"call_extra_{idx}"),
+                )
             )
 
         return {
@@ -288,6 +364,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
             "local_docs": local_docs,
             "web_docs": web_docs,
             "retrieved_ids": retrieved_ids,
+            "executed_queries": executed_queries,
             "web_calls": web_calls,
             "steps": state["steps"] + 1,
             "trajectory": traj,
@@ -308,7 +385,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
             parsed = response.get("parsed")
             raw_msg = response.get("raw")
             in_tok, out_tok = self._extract_usage(raw_msg)
-            answer_text = self._extract_answer(parsed)
+            answer_text = self._extract_answer(parsed, raw_msg=raw_msg)
         except Exception as e:
             in_tok, out_tok = 0, 0
             answer_text = "UNANSWERABLE"
@@ -341,7 +418,14 @@ class AgenticRAGPipeline(BaseQAPipeline):
                 "synthesize": "synthesize_answer",
             },
         )
-        graph.add_edge("execute_tools", "agent_reason")
+        graph.add_conditional_edges(
+            "execute_tools",
+            self._route_after_tools,
+            {
+                "agent_reason": "agent_reason",
+                "synthesize": "synthesize_answer",
+            },
+        )
         graph.add_edge("synthesize_answer", END)
 
         return graph.compile()
@@ -355,6 +439,7 @@ class AgenticRAGPipeline(BaseQAPipeline):
             "local_docs": [],
             "web_docs": [],
             "retrieved_ids": [],
+            "executed_queries": [],
             "web_calls": 0,
             "llm_calls": 0,
             "steps": 0,

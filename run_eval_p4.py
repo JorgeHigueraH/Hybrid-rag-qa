@@ -21,6 +21,7 @@ MODELS = [
     "qwen2.5:3b",
     "qwen2.5:7b",
     "llama3.1:8b",
+    "gemma4:12b"
 ]
 
 PROMPT_CONFIGS = [
@@ -209,6 +210,7 @@ def plot_speed_vs_accuracy(
         "qwen2.5:3b": "#1f77b4",
         "qwen2.5:7b": "#2ca02c",
         "llama3.1:8b": "#d62728",
+        "gemma4:12b": "#9467bd",
     }
 
     markers = {
